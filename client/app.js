@@ -1,4 +1,6 @@
 const root = document.querySelector("#app");
+const AVATAR_BOUND_MIN = 4;
+const AVATAR_BOUND_MAX = 96;
 
 const STORAGE_SESSION = "zjh-live-session-id";
 const STORAGE_ROOM = "zjh-live-room-code";
@@ -7,16 +9,16 @@ const storage = window.sessionStorage;
 const initialUi = readStoredUiState();
 
 const seatCoordinates = [
-  { x: 50, y: 13 },
-  { x: 72, y: 18 },
-  { x: 85, y: 34 },
-  { x: 85, y: 63 },
-  { x: 72, y: 82 },
-  { x: 50, y: 88 },
-  { x: 28, y: 82 },
-  { x: 15, y: 63 },
-  { x: 15, y: 34 },
-  { x: 28, y: 18 },
+  { x: 50, y: 11 },
+  { x: 71, y: 17 },
+  { x: 84, y: 34 },
+  { x: 83, y: 61 },
+  { x: 70, y: 79 },
+  { x: 50, y: 85 },
+  { x: 30, y: 79 },
+  { x: 17, y: 61 },
+  { x: 16, y: 34 },
+  { x: 29, y: 17 },
 ];
 
 const state = {
@@ -28,6 +30,10 @@ const state = {
   reconnectTimer: null,
   reconnectAttempts: 0,
   isRecoveringRoom: false,
+  renderFrame: 0,
+  lastMarkup: "",
+  lastUiSnapshot: "",
+  lastSsePayload: "",
   ui: {
     homeMode: initialUi.homeMode,
     panel: initialUi.panel,
@@ -36,6 +42,16 @@ const state = {
     error: "",
     info: "",
   },
+  avatarKeys: {
+    up: false,
+    down: false,
+    left: false,
+    right: false,
+  },
+  avatarMoveLoop: 0,
+  avatarLastTs: 0,
+  avatarLastSentAt: 0,
+  avatarStageTimer: 0,
 };
 
 function readStoredUiState() {
@@ -44,7 +60,7 @@ function readStoredUiState() {
     const parsed = raw ? JSON.parse(raw) : {};
     return {
       homeMode: parsed.homeMode === "join" ? "join" : "create",
-      panel: ["invite", "members", "rules", "logs"].includes(parsed.panel) ? parsed.panel : null,
+      panel: ["invite", "members", "rules", "logs", "chat"].includes(parsed.panel) ? parsed.panel : null,
       seatModal:
         Number.isInteger(parsed.seatModal) && parsed.seatModal >= 0 && parsed.seatModal < 10
           ? parsed.seatModal
@@ -62,15 +78,19 @@ function readStoredUiState() {
 }
 
 function persistUiState() {
-  storage.setItem(
-    STORAGE_UI,
-    JSON.stringify({
-      homeMode: state.ui.homeMode,
-      panel: state.ui.panel,
-      seatModal: state.ui.seatModal,
-      peekTargetId: state.ui.peekTargetId,
-    }),
-  );
+  const nextSnapshot = JSON.stringify({
+    homeMode: state.ui.homeMode,
+    panel: state.ui.panel,
+    seatModal: state.ui.seatModal,
+    peekTargetId: state.ui.peekTargetId,
+  });
+
+  if (state.lastUiSnapshot === nextSnapshot) {
+    return;
+  }
+
+  state.lastUiSnapshot = nextSnapshot;
+  storage.setItem(STORAGE_UI, nextSnapshot);
 }
 
 function getOrCreateSessionId() {
@@ -93,6 +113,15 @@ function seatLabel(seatIndex) {
   return `座位 ${seatIndex + 1}`;
 }
 
+function formatRelativeSeconds(targetAt) {
+  if (!targetAt) {
+    return "";
+  }
+
+  const seconds = Math.max(1, Math.ceil((targetAt - Date.now()) / 1000));
+  return `${seconds} 秒`;
+}
+
 function escapeHtml(text) {
   return String(text)
     .replaceAll("&", "&amp;")
@@ -100,6 +129,10 @@ function escapeHtml(text) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+function renderMultilineText(text) {
+  return escapeHtml(text).replaceAll("\n", "<br />");
 }
 
 function getViewerPlayer() {
@@ -126,6 +159,99 @@ function getCurrentActor() {
     return null;
   }
   return state.roomView.players.find((player) => player.id === state.roomView.game.currentActorId) ?? null;
+}
+
+function getPlayerByIdView(playerId) {
+  return state.roomView?.players.find((player) => player.id === playerId) ?? null;
+}
+
+function updatePlayerAvatarInRoomView(playerId, nextAvatar) {
+  if (!state.roomView) {
+    return;
+  }
+
+  const mergeAvatar = (player) =>
+    player?.id === playerId
+      ? {
+          ...player,
+          avatar: {
+            ...(player.avatar ?? {}),
+            ...nextAvatar,
+          },
+        }
+      : player;
+
+  state.roomView.players = state.roomView.players.map(mergeAvatar);
+  state.roomView.waitingPlayers = state.roomView.waitingPlayers.map(mergeAvatar);
+  state.roomView.seats = state.roomView.seats.map((player) => (player ? mergeAvatar(player) : null));
+}
+
+function preserveViewerAvatar(nextRoomView) {
+  if (!state.roomView || !nextRoomView?.viewer?.playerId) {
+    return nextRoomView;
+  }
+
+  const viewerId = nextRoomView.viewer.playerId;
+  const currentViewer = state.roomView.players?.find((player) => player.id === viewerId);
+  if (!currentViewer?.avatar) {
+    return nextRoomView;
+  }
+
+  const isMoving = state.avatarKeys.up || state.avatarKeys.down || state.avatarKeys.left || state.avatarKeys.right;
+  const mergeViewer = (player) =>
+    player?.id === viewerId
+      ? {
+          ...player,
+          avatar: {
+            ...(player.avatar ?? {}),
+            x: currentViewer.avatar.x,
+            y: currentViewer.avatar.y,
+            facing: isMoving ? currentViewer.avatar.facing : player.avatar?.facing ?? currentViewer.avatar.facing,
+          },
+        }
+      : player;
+
+  return {
+    ...nextRoomView,
+    players: nextRoomView.players.map(mergeViewer),
+    waitingPlayers: nextRoomView.waitingPlayers.map(mergeViewer),
+    seats: nextRoomView.seats.map((player) => (player ? mergeViewer(player) : null)),
+  };
+}
+
+function applyPresenceSnapshot(snapshot) {
+  if (!state.roomView || !snapshot?.players) {
+    return;
+  }
+
+  const viewerId = state.roomView.viewer?.playerId;
+  const currentViewer = viewerId ? getPlayerByIdView(viewerId) : null;
+  const isMoving = state.avatarKeys.up || state.avatarKeys.down || state.avatarKeys.left || state.avatarKeys.right;
+  snapshot.players.forEach((entry) => {
+    if (!entry?.id || !entry.avatar) {
+      return;
+    }
+    if (entry.id === viewerId && currentViewer?.avatar) {
+      updatePlayerAvatarInRoomView(entry.id, {
+        ...entry.avatar,
+        x: currentViewer.avatar.x,
+        y: currentViewer.avatar.y,
+        facing: isMoving ? currentViewer.avatar.facing : entry.avatar.facing ?? currentViewer.avatar.facing,
+      });
+      return;
+    }
+    updatePlayerAvatarInRoomView(entry.id, entry.avatar);
+  });
+}
+
+function isInteractiveTypingTarget(target) {
+  return Boolean(
+    target &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT" ||
+        target.isContentEditable),
+  );
 }
 
 async function request(path, options = {}) {
@@ -175,6 +301,31 @@ async function joinRoom({ roomCode, playerName, bankroll }) {
   await connectToRoom(payload.roomCode, payload.state);
   state.ui.info = "你已经进入房间，等房主安排座位后就能开局。";
   renderApp();
+}
+
+async function sendPresenceAction(action, extra = {}) {
+  if (!state.roomCode) {
+    return;
+  }
+
+  try {
+    const payload = await request(`/api/rooms/${encodeURIComponent(state.roomCode)}/actions`, {
+      method: "POST",
+      body: JSON.stringify({
+        sessionId: state.sessionId,
+        action,
+        ...extra,
+      }),
+    });
+
+    if (payload.presence) {
+      applyPresenceSnapshot(payload.presence);
+      syncAvatarStage();
+    }
+  } catch (error) {
+    state.ui.error = error instanceof Error ? error.message : "互动同步失败。";
+    renderApp();
+  }
 }
 
 async function fetchRoomState(roomCode) {
@@ -255,18 +406,18 @@ function scheduleRoomReconnect(message = "房间连接短暂中断，正在自�
 function startPolling() {
   stopPolling();
   state.pollTimer = window.setInterval(async () => {
-    if (!state.roomCode) {
+    if (!state.roomCode || document.visibilityState === "hidden") {
       return;
     }
 
     try {
       const latestState = await fetchRoomState(state.roomCode);
-      state.roomView = latestState;
+      state.roomView = preserveViewerAvatar(latestState);
       renderApp();
     } catch {
       // SSE is still the primary realtime channel; polling only fills occasional gaps.
     }
-  }, 3000);
+  }, 6000);
 }
 
 async function connectToRoom(roomCode, nextState = null, options = {}) {
@@ -274,12 +425,14 @@ async function connectToRoom(roomCode, nextState = null, options = {}) {
   closeStream();
   stopPolling();
   clearReconnectTimer();
+  stopAvatarMovement();
   state.roomCode = roomCode;
   state.reconnectAttempts = 0;
   state.isRecoveringRoom = false;
   storage.setItem(STORAGE_ROOM, roomCode);
   localStorage.removeItem(STORAGE_ROOM);
-  state.roomView = nextState ?? (await fetchRoomState(roomCode));
+  state.roomView = preserveViewerAvatar(nextState ?? (await fetchRoomState(roomCode)));
+  state.lastSsePayload = "";
   if (!preserveUi) {
     state.ui.panel = null;
     state.ui.seatModal = null;
@@ -292,8 +445,18 @@ async function connectToRoom(roomCode, nextState = null, options = {}) {
   );
 
   stream.addEventListener("state", (event) => {
-    state.roomView = JSON.parse(event.data);
+    if (event.data === state.lastSsePayload) {
+      return;
+    }
+    state.lastSsePayload = event.data;
+    state.roomView = preserveViewerAvatar(JSON.parse(event.data));
     renderApp();
+  });
+
+  stream.addEventListener("presence", (event) => {
+    const payload = JSON.parse(event.data);
+    applyPresenceSnapshot(payload);
+    syncAvatarStage();
   });
 
   stream.addEventListener("room_closed", (event) => {
@@ -302,11 +465,13 @@ async function connectToRoom(roomCode, nextState = null, options = {}) {
   });
 
   stream.onerror = () => {
+    startPolling();
     scheduleRoomReconnect("实时连接短暂中断，正在恢复房间同步。");
   };
 
   stream.onopen = () => {
     clearReconnectTimer();
+    stopPolling();
     state.reconnectAttempts = 0;
     state.isRecoveringRoom = false;
     state.ui.error = "";
@@ -321,13 +486,16 @@ function clearRoom(message = "") {
   closeStream();
   stopPolling();
   clearReconnectTimer();
+  stopAvatarMovement();
   state.roomCode = "";
   state.roomView = null;
+  state.lastSsePayload = "";
   state.reconnectAttempts = 0;
   state.isRecoveringRoom = false;
   state.ui.panel = null;
   state.ui.seatModal = null;
   state.ui.peekTargetId = null;
+  state.avatarLastSentAt = 0;
   storage.removeItem(STORAGE_ROOM);
   localStorage.removeItem(STORAGE_ROOM);
   state.ui.info = message;
@@ -618,6 +786,267 @@ function renderShowdownVoteBox(me) {
   `;
 }
 
+function renderAutoNextSummary() {
+  const roomView = state.roomView;
+  if (!roomView?.settings?.autoNextHand) {
+    return "";
+  }
+
+  if (!roomView.canStart) {
+    return `
+      <div class="action-note auto-next-note">
+        <strong>自动连开待恢复</strong>
+        <p>当前有玩家筹码不足 ${formatMoney(roomView.limits.blindCall)} 或人数不足，系统会等补码和人数条件满足后再继续自动开下一局。</p>
+      </div>
+    `;
+  }
+
+  if (roomView.game.phase === "finished" && roomView.game.autoStartAt) {
+    return `
+      <div class="action-note auto-next-note">
+        <strong>自动连开已开启</strong>
+        <p>这局结算后会继续留在同一房间，预计 ${formatRelativeSeconds(roomView.game.autoStartAt)} 后自动发下一局。</p>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="action-note auto-next-note">
+      <strong>自动连开已开启</strong>
+      <p>这一桌会在每局结算后自动继续下一局，不需要房主手动再点一次开始。</p>
+    </div>
+  `;
+}
+
+function renderPrivateNotice() {
+  const note = state.roomView?.viewer?.privateNotice?.trim();
+  if (!note) {
+    return "";
+  }
+
+  return `
+    <div class="action-note private-note">
+      <strong>仅你可见</strong>
+      <p>${renderMultilineText(note)}</p>
+    </div>
+  `;
+}
+
+function renderTableQuickBar() {
+  const roomView = state.roomView;
+  const me = getViewerPlayer();
+  if (!roomView) {
+    return "";
+  }
+
+  const canVote =
+    roomView.game.phase === "inHand" &&
+    !!me &&
+    me.activeInHand &&
+    !me.folded &&
+    roomView.game.showdownEligibleCount >= 2;
+
+  const voteLabel =
+    roomView.game.phase !== "inHand"
+      ? "提前开牌"
+      : roomView.game.showdownRequestedByViewer
+        ? `取消开牌 ${roomView.game.showdownVoteCount}/${roomView.game.showdownEligibleCount}`
+        : `提前开牌 ${roomView.game.showdownVoteCount}/${roomView.game.showdownEligibleCount}`;
+
+  return `
+    <div class="table-quick-bar">
+      <div class="table-quick-actions">
+        <button class="ghost-btn" type="button" data-action="open-panel" data-panel="chat">
+          聊天${roomView.chat?.length ? ` (${roomView.chat.length})` : ""}
+        </button>
+        <button
+          class="${roomView.game.showdownRequestedByViewer ? "ghost-btn" : "primary-btn"}"
+          type="button"
+          data-action="toggle-showdown-vote"
+          ${canVote ? "" : "disabled"}
+        >
+          ${voteLabel}
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderAvatarControlBox() {
+  const me = getViewerPlayer();
+  if (!me) {
+    return "";
+  }
+
+  return `
+    <div class="avatar-control-box">
+      <div class="mini-label-row">
+        <span class="eyebrow">桌上小人</span>
+        <span class="mini-hint"><code>WASD</code> / <code>F</code> <code>G</code> <code>H</code> <code>J</code> <code>K</code> <code>L</code></span>
+      </div>
+      <div class="avatar-emote-row">
+        <button class="ghost-btn" type="button" data-action="avatar-emote" data-emote="hello">F 招呼</button>
+        <button class="ghost-btn" type="button" data-action="avatar-emote" data-emote="splash">G 泼水</button>
+        <button class="ghost-btn" type="button" data-action="avatar-emote" data-emote="bonk">H 敲</button>
+        <button class="ghost-btn" type="button" data-action="avatar-emote" data-emote="heart">J 比心</button>
+        <button class="ghost-btn" type="button" data-action="avatar-emote" data-emote="dance">K 跳舞</button>
+        <button class="ghost-btn" type="button" data-action="avatar-emote" data-emote="cheer">L 欢呼</button>
+      </div>
+    </div>
+  `;
+}
+
+function syncAvatarStage() {
+  const stage = document.querySelector("#avatarStage");
+  if (!stage || !state.roomView) {
+    return;
+  }
+
+  const viewerId = state.roomView.viewer.playerId;
+  const now = Date.now();
+  let nextExpiry = 0;
+  stage.innerHTML = state.roomView.players
+    .map((player) => {
+      const avatar = player.avatar ?? {};
+      const bubbleActive = avatar.bubbleUntil && avatar.bubbleUntil > now && avatar.bubbleText;
+      const effectActive = avatar.effectUntil && avatar.effectUntil > now && avatar.effectType;
+      const isMoving =
+        viewerId === player.id &&
+        (state.avatarKeys.up || state.avatarKeys.down || state.avatarKeys.left || state.avatarKeys.right);
+      if (bubbleActive) {
+        nextExpiry = nextExpiry ? Math.min(nextExpiry, avatar.bubbleUntil) : avatar.bubbleUntil;
+      }
+      if (effectActive) {
+        nextExpiry = nextExpiry ? Math.min(nextExpiry, avatar.effectUntil) : avatar.effectUntil;
+      }
+
+      const bubble = bubbleActive
+        ? `<div class="avatar-bubble tone-${escapeHtml(avatar.bubbleKind || "chat")}">${escapeHtml(avatar.bubbleText)}</div>`
+        : "";
+      const effect = effectActive ? `<div class="avatar-effect is-${escapeHtml(avatar.effectType)}"></div>` : "";
+      const entityClass = [
+        "avatar-entity",
+        viewerId === player.id ? "is-self" : "",
+        `is-${escapeHtml(avatar.shape || "round")}`,
+        `kind-${escapeHtml(avatar.kind || "mochi")}`,
+        `facing-${escapeHtml(avatar.facing || "right")}`,
+        effectActive ? `effect-${escapeHtml(avatar.effectType)}` : "",
+        isMoving ? "is-moving" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+
+      return `
+        <div
+          class="${entityClass}"
+          style="left:${avatar.x ?? 50}%; top:${avatar.y ?? 50}%; --avatar-hue:${avatar.hue ?? 44};"
+        >
+          ${bubble}
+          ${effect}
+          <div class="avatar-figure">
+            <span class="avatar-shadow"></span>
+            <span class="avatar-limb arm left"></span>
+            <span class="avatar-limb arm right"></span>
+            <span class="avatar-limb leg left"></span>
+            <span class="avatar-limb leg right"></span>
+            <span class="avatar-body">
+              <span class="avatar-eye left"></span>
+              <span class="avatar-eye right"></span>
+              <span class="avatar-mouth"></span>
+            </span>
+          </div>
+          <div class="avatar-name-tag">${escapeHtml(player.name)}</div>
+        </div>
+      `;
+    })
+    .join("");
+
+  if (state.avatarStageTimer) {
+    window.clearTimeout(state.avatarStageTimer);
+    state.avatarStageTimer = 0;
+  }
+
+  if (nextExpiry) {
+    state.avatarStageTimer = window.setTimeout(() => {
+      state.avatarStageTimer = 0;
+      syncAvatarStage();
+    }, Math.max(120, nextExpiry - Date.now() + 30));
+  }
+}
+
+function stopAvatarMovement() {
+  if (state.avatarMoveLoop) {
+    window.cancelAnimationFrame(state.avatarMoveLoop);
+    state.avatarMoveLoop = 0;
+  }
+  if (state.avatarStageTimer) {
+    window.clearTimeout(state.avatarStageTimer);
+    state.avatarStageTimer = 0;
+  }
+  state.avatarLastTs = 0;
+  state.avatarKeys.up = false;
+  state.avatarKeys.down = false;
+  state.avatarKeys.left = false;
+  state.avatarKeys.right = false;
+}
+
+function queueAvatarMovementFrame() {
+  if (state.avatarMoveLoop) {
+    return;
+  }
+
+  state.avatarMoveLoop = window.requestAnimationFrame(stepAvatarMovement);
+}
+
+function stepAvatarMovement(timestamp) {
+  state.avatarMoveLoop = 0;
+  const me = getViewerPlayer();
+  if (!me || !state.roomView) {
+    stopAvatarMovement();
+    return;
+  }
+
+  const horizontal = (state.avatarKeys.right ? 1 : 0) - (state.avatarKeys.left ? 1 : 0);
+  const vertical = (state.avatarKeys.down ? 1 : 0) - (state.avatarKeys.up ? 1 : 0);
+  if (!horizontal && !vertical) {
+    state.avatarLastTs = 0;
+    return;
+  }
+
+  const previousTs = state.avatarLastTs || timestamp;
+  const deltaSeconds = Math.min(0.05, (timestamp - previousTs) / 1000);
+  state.avatarLastTs = timestamp;
+
+  const current = getPlayerByIdView(me.id);
+  const currentAvatar = current?.avatar;
+  if (!currentAvatar) {
+    return;
+  }
+
+  const speed = 22;
+  const distance = deltaSeconds * speed;
+  const diagonalScale = horizontal && vertical ? Math.SQRT1_2 : 1;
+  const nextX = Math.min(
+    AVATAR_BOUND_MAX,
+    Math.max(AVATAR_BOUND_MIN, (currentAvatar.x ?? 50) + horizontal * distance * diagonalScale),
+  );
+  const nextY = Math.min(
+    AVATAR_BOUND_MAX,
+    Math.max(AVATAR_BOUND_MIN, (currentAvatar.y ?? 50) + vertical * distance * diagonalScale),
+  );
+  const nextFacing = horizontal < 0 ? "left" : horizontal > 0 ? "right" : currentAvatar.facing ?? "right";
+
+  updatePlayerAvatarInRoomView(me.id, { x: nextX, y: nextY, facing: nextFacing });
+  syncAvatarStage();
+
+  if (timestamp - state.avatarLastSentAt >= 110) {
+    state.avatarLastSentAt = timestamp;
+    sendPresenceAction("move_avatar", { x: nextX, y: nextY, facing: nextFacing });
+  }
+
+  queueAvatarMovementFrame();
+}
+
 function renderCommandArea() {
   const roomView = state.roomView;
   const me = getViewerPlayer();
@@ -627,25 +1056,43 @@ function renderCommandArea() {
     return "";
   }
 
+  const statusText = !me
+    ? "旁观"
+    : me.isAllIn
+      ? "全下"
+      : me.folded
+        ? "弃牌"
+        : me.hasSeen
+          ? "已看牌"
+          : "暗牌中";
+  const autoText = !roomView.settings.autoNextHand
+    ? "连开关"
+    : roomView.canStart
+      ? roomView.game.phase === "finished" && roomView.game.autoStartAt
+        ? `连开 ${formatRelativeSeconds(roomView.game.autoStartAt)}`
+        : "连开开"
+      : "等补码";
+
   if (roomView.game.phase === "lobby") {
     return `
-      <div class="command-header">
-        <div>
-          <p class="eyebrow">Main Control</p>
-          <h2>${roomView.viewer.isOwner ? "先邀请朋友、再落座、后开局" : "等待房主安排座位并开始"}</h2>
-          <p class="section-text">
-            ${roomView.viewer.isOwner ? "朋友加入后会自动进入成员列表，你只需要点击空座安排入桌。" : "你已经在房间里了，等房主安排你入座后，就能跟大家一起开局。"}
-          </p>
+      <div class="compact-command">
+        <div class="mini-label-row">
+          <span class="eyebrow">控制</span>
+          <span class="mini-hint">${roomView.viewer.isOwner ? "房主" : "玩家"}</span>
         </div>
-        <div class="button-row button-row-wrap">
+        <div class="compact-status-row">
+          <span class="status-pill">${roomView.canStart ? "可开局" : "等入座"}</span>
+          <span class="status-pill">${autoText}</span>
+        </div>
+        <div class="button-stack">
           ${
             roomView.viewer.isOwner
               ? `
-                <button class="primary-btn" type="button" data-action="start-hand" ${roomView.canStart ? "" : "disabled"}>开始本局</button>
-                <button class="ghost-btn" type="button" data-action="open-panel" data-panel="invite">邀请朋友</button>
+                <button class="primary-btn full-width" type="button" data-action="start-hand" ${roomView.canStart ? "" : "disabled"}>开始本局</button>
+                <button class="ghost-btn full-width" type="button" data-action="open-panel" data-panel="invite">邀请朋友</button>
               `
               : `
-                <button class="ghost-btn" type="button" data-action="open-panel" data-panel="invite">查看房间信息</button>
+                <button class="ghost-btn full-width" type="button" data-action="open-panel" data-panel="invite">查看房间</button>
               `
           }
         </div>
@@ -655,19 +1102,15 @@ function renderCommandArea() {
 
   if (roomView.game.phase === "finished") {
     return `
-      <div class="command-header">
-        <div>
-          <p class="eyebrow">Round Result</p>
-          <h2>${escapeHtml(roomView.game.resultMessage)}</h2>
-          <p class="section-text">摊牌已经完成。房主可以直接再开一局，大家仍然留在同一个联机房间里。</p>
+      <div class="compact-command">
+        <div class="mini-label-row">
+          <span class="eyebrow">结算</span>
+          <span class="mini-hint">${autoText}</span>
         </div>
+        <div class="result-pill">${escapeHtml(roomView.game.resultMessage)}</div>
         ${
-          roomView.viewer.isOwner
-            ? `
-              <div class="button-row">
-                <button class="primary-btn" type="button" data-action="start-hand" ${roomView.canStart ? "" : "disabled"}>再开一局</button>
-              </div>
-            `
+          roomView.viewer.isOwner && !roomView.settings.autoNextHand
+            ? `<button class="primary-btn full-width" type="button" data-action="start-hand" ${roomView.canStart ? "" : "disabled"}>再开一局</button>`
             : ""
         }
       </div>
@@ -676,11 +1119,14 @@ function renderCommandArea() {
 
   if (!me || me.seatIndex === null) {
     return `
-      <div class="command-header">
-        <div>
-          <p class="eyebrow">Waiting</p>
-          <h2>你已经在房间里，等待房主安排座位</h2>
-          <p class="section-text">联机状态已经同步成功。等房主把你安排进桌后，你的设备会自动进入可操作状态。</p>
+      <div class="compact-command">
+        <div class="mini-label-row">
+          <span class="eyebrow">等待</span>
+          <span class="mini-hint">等房主安排</span>
+        </div>
+        <div class="compact-status-row">
+          <span class="status-pill">未入座</span>
+          <span class="status-pill">${autoText}</span>
         </div>
       </div>
     `;
@@ -688,83 +1134,61 @@ function renderCommandArea() {
 
   if (!currentActor || currentActor.id !== me.id) {
     return `
-      <div class="command-header">
-        <div>
-          <p class="eyebrow">Action Desk</p>
-          <h2>${currentActor ? `现在轮到 ${escapeHtml(currentActor.name)}` : "正在整理行动顺序"}</h2>
-          <p class="section-text">
-            ${
-              me.isAllIn
-                ? "你当前已经全下，仍然在场，等其他玩家结束本轮后会自动开牌结算。"
-                : "你的设备会实时同步当前行动玩家和底池，不需要刷新页面。"
-            }
-          </p>
+      <div class="compact-command">
+        <div class="mini-label-row">
+          <span class="eyebrow">当前局面</span>
+          <span class="mini-hint">${currentActor ? `轮到 ${escapeHtml(currentActor.name)}` : "等待中"}</span>
+        </div>
+        <div class="compact-status-row">
+          <span class="status-pill">${statusText}</span>
+          <span class="status-pill">${formatMoney(me.bankroll)}</span>
+          <span class="status-pill">${autoText}</span>
         </div>
       </div>
-      ${renderShowdownVoteBox(me)}
     `;
   }
 
   const peekCandidates = getPeekCandidates();
-  const peekedTargetIds = getPeekedTargetIds(me);
   const activeOpponents = state.roomView.players.filter(
     (player) => player.id !== me.id && player.activeInHand && !player.folded && player.seatIndex !== null,
   );
   const peekDisabled = !peekCandidates.length;
-  const seenActions = `
-    <div class="button-row button-row-wrap">
-      <button class="primary-btn" type="button" data-action="seen-call">看牌后跟注 ${formatMoney(roomView.limits.seenCall)}</button>
-      <button class="ghost-btn" type="button" data-action="open-peek" ${peekDisabled ? "disabled" : ""}>
-        ${
-          !activeOpponents.length
-            ? "当前没有可看的对手"
-            : !peekCandidates.length
-              ? "当前对手你都已经看过"
-              : `看别人 2 张后继续 ${formatMoney(roomView.limits.peekFee + roomView.limits.seenCall)}`
-        }
-      </button>
-      <button class="danger-btn" type="button" data-action="fold">弃牌</button>
-    </div>
-    <p class="action-note">
-      ${
-        !activeOpponents.length
-          ? "当前桌上已经没有其他仍在局中的目标可看，等新的回合或其他人继续行动后再看。"
-          : !peekCandidates.length
-            ? "你本局已经看过当前仍在局中的所有对手了，不能重复看同一个人。其他人仍会知道是谁看了谁；被看的人在看过自己手牌后，会知道被看了哪两张。"
-            : peekedTargetIds.length
-              ? `你本局已经看过 ${peekedTargetIds.length} 位对手，但还可以继续看没有看过的新目标。看别人牌会先付 ${formatMoney(
-                  roomView.limits.peekFee,
-                )} 查看 2 张，再补 ${formatMoney(roomView.limits.seenCall)} 继续留局。`
-              : `看别人牌会先付 ${formatMoney(roomView.limits.peekFee)} 查看 2 张，再补 ${formatMoney(
-                  roomView.limits.seenCall,
-                )} 继续留局。同一位对手每局只能被你查看一次，但你仍可以换看其他人。`
-      }
-    </p>
-  `;
 
   const blindActions = `
-    <div class="button-row button-row-wrap">
-      <button class="primary-btn" type="button" data-action="blind-call">暗跟 ${formatMoney(roomView.limits.blindCall)}</button>
-      <button class="ghost-btn" type="button" data-action="see-cards">看自己的牌</button>
-      <button class="danger-btn" type="button" data-action="fold">弃牌</button>
+    <div class="button-stack">
+      <button class="primary-btn full-width" type="button" data-action="blind-call">暗跟 ${formatMoney(roomView.limits.blindCall)}</button>
+      <button class="ghost-btn full-width" type="button" data-action="see-cards">看牌</button>
+      <button class="danger-btn full-width" type="button" data-action="fold">弃牌</button>
     </div>
-    <p class="action-note">第一步可以继续暗跟 20，或者先看自己的 3 张牌。看完后如果继续，需要跟注 50；如果后面全员同意，也可以提前开牌比大小。</p>
+  `;
+
+  const seenActionsCompact = `
+    <div class="button-stack">
+      <button class="primary-btn full-width" type="button" data-action="seen-call">加注 ${formatMoney(roomView.limits.seenCall)}</button>
+      <button class="ghost-btn full-width" type="button" data-action="open-peek" ${peekDisabled ? "disabled" : ""}>看 2 张</button>
+      <button class="danger-btn full-width" type="button" data-action="fold">弃牌</button>
+    </div>
   `;
 
   return `
-    <div class="command-header">
-      <div>
-        <p class="eyebrow">Action Desk</p>
-        <h2>轮到你了，${escapeHtml(me.name)}</h2>
-        <p class="section-text">
-          第 ${roomView.game.round} 轮 · 当前剩余 ${formatMoney(me.bankroll)} · 状态：${escapeHtml(
-            me.isAllIn ? "全下待结算" : me.hasSeen ? "已看牌" : "暗牌",
-          )}
-        </p>
+    <div class="compact-command">
+      <div class="mini-label-row">
+        <span class="eyebrow">你的操作</span>
+        <span class="mini-hint">第 ${roomView.game.round} 轮</span>
       </div>
+      <div class="compact-status-row">
+        <span class="status-pill">到你了</span>
+        <span class="status-pill">${statusText}</span>
+        <span class="status-pill">${formatMoney(me.bankroll)}</span>
+      </div>
+      ${me.hasSeen ? seenActionsCompact : blindActions}
+      ${
+        me.hasSeen && !peekDisabled && activeOpponents.length
+          ? `<div class="mini-hint">还能看新目标</div>`
+          : ""
+      }
+      <div class="mini-hint">${autoText}</div>
     </div>
-    ${me.hasSeen ? seenActions : blindActions}
-    ${renderShowdownVoteBox(me)}
   `;
 }
 
@@ -797,7 +1221,6 @@ function renderTableSeats() {
                 <div class="seat-name">${escapeHtml(player.name)}</div>
                 <div class="seat-bankroll">${formatMoney(player.bankroll)}</div>
                 <div class="seat-status">${escapeHtml(player.status)}</div>
-                ${player.lastActionText ? `<div class="seat-action">${escapeHtml(player.lastActionText)}</div>` : ""}
                 ${renderSeatCards(player)}
               `
               : `
@@ -819,16 +1242,58 @@ function renderRoomView() {
 
   return `
     <div class="page-shell">
-      <header class="surface room-top">
+      <section class="surface table-card table-card-primary">
+        <div class="table-topline">
+          <div>
+            <p class="eyebrow">牌桌</p>
+            <h1>${escapeHtml(roomView.room.name)}</h1>
+          </div>
+          <div class="table-top-metrics">
+            <div class="metric-card compact-metric">
+              <span>局</span>
+              <strong>第 ${roomView.game.round || 0} 轮</strong>
+            </div>
+            <div class="metric-card compact-metric">
+              <span>轮到</span>
+              <strong>${roomView.game.currentActorName ? escapeHtml(roomView.game.currentActorName) : "等待开局"}</strong>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-workbench">
+          <div class="table-main-column">
+            <div class="table-shell">
+              <div class="table-board">
+                <div class="table-ring" aria-hidden="true"></div>
+                <div class="table-avatar-layer">
+                  <div id="avatarStage" class="avatar-stage avatar-stage-table" aria-label="牌桌小人互动区"></div>
+                </div>
+                <div class="table-center">
+                  <div class="table-pot">
+                    <span>Pot</span>
+                    <strong>${formatMoney(roomView.game.pot)}</strong>
+                  </div>
+                  <p class="table-banner">${escapeHtml(roomView.game.resultMessage)}</p>
+                </div>
+                <div class="table-seats">${renderTableSeats()}</div>
+              </div>
+            </div>
+            ${renderTableQuickBar()}
+            ${renderPrivateNotice()}
+            ${renderStatusLine()}
+          </div>
+          <aside class="action-sidebar surface">
+            ${renderCommandArea()}
+            ${renderAvatarControlBox()}
+          </aside>
+        </div>
+      </section>
+
+      <section class="surface room-top room-info-card">
         <div class="room-top-main">
           <div>
-            <p class="eyebrow">Realtime Room</p>
-            <h1>${escapeHtml(roomView.room.name)}</h1>
-            <p class="hero-text">
-              房主：${escapeHtml(roomView.room.ownerName)} · 房间号：${escapeHtml(roomView.room.code)} · 访问地址：${escapeHtml(
-                window.location.origin,
-              )}
-            </p>
+            <p class="eyebrow">房间</p>
+            <h2>${escapeHtml(roomView.room.code)}</h2>
           </div>
           <div class="button-row button-row-wrap">
             <button class="ghost-btn" type="button" data-action="copy-room-code">复制房间号</button>
@@ -846,62 +1311,16 @@ function renderRoomView() {
 
         <div class="metric-grid">
           <div class="metric-card">
-            <span>底池</span>
-            <strong>${formatMoney(roomView.game.pot)}</strong>
+            <span>房主</span>
+            <strong>${escapeHtml(roomView.room.ownerName)}</strong>
           </div>
           <div class="metric-card">
-            <span>轮次</span>
-            <strong>第 ${roomView.game.round || 0} 轮</strong>
+            <span>已落座</span>
+            <strong>${roomView.seats.filter(Boolean).length}/10</strong>
           </div>
           <div class="metric-card">
-            <span>当前行动</span>
-            <strong>${roomView.game.currentActorName ? escapeHtml(roomView.game.currentActorName) : "等待开局"}</strong>
-          </div>
-          <div class="metric-card">
-            <span>我的状态</span>
-            <strong>${me ? escapeHtml(me.status) : "旁观中"}</strong>
-          </div>
-        </div>
-        ${renderStatusLine()}
-      </header>
-
-      <section class="surface command-card">
-        ${renderCommandArea()}
-      </section>
-
-      <section class="surface table-card">
-        <div class="section-head">
-          <div>
-            <p class="eyebrow">Table</p>
-            <h2>多设备实时同步牌桌</h2>
-          </div>
-          <p class="section-text">发牌、看牌、底池和轮次都由服务端统一判定。你现在看到的桌面，就是所有设备共同参与的同一局。</p>
-        </div>
-
-        <div class="table-shell">
-          <div class="table-board">
-            <div class="table-ring" aria-hidden="true"></div>
-            <div class="table-center">
-              <p class="eyebrow">Casino Table</p>
-              <h2>皇家牌桌</h2>
-              <p class="table-banner">${escapeHtml(roomView.game.resultMessage)}</p>
-              <div class="chip-stack" aria-hidden="true">
-                <span></span>
-                <span></span>
-                <span></span>
-              </div>
-              <div class="center-boxes">
-                <div class="center-box">
-                  <span>房间号</span>
-                  <strong>${escapeHtml(roomView.room.code)}</strong>
-                </div>
-                <div class="center-box">
-                  <span>落座人数</span>
-                  <strong>${roomView.seats.filter(Boolean).length}/10</strong>
-                </div>
-              </div>
-            </div>
-            <div class="table-seats">${renderTableSeats()}</div>
+            <span>连开</span>
+            <strong>${roomView.settings.autoNextHand ? "开启" : "关闭"}</strong>
           </div>
         </div>
       </section>
@@ -951,6 +1370,40 @@ function renderDrawer() {
     `;
   }
 
+  if (state.ui.panel === "chat") {
+    title = "房间聊天";
+    content = `
+      <div class="chat-shell">
+        <div class="chat-list">
+          ${
+            state.roomView.chat.length
+              ? state.roomView.chat
+                  .map(
+                    (entry) => `
+                      <article class="chat-item ${entry.playerId === state.roomView.viewer.playerId ? "is-self" : ""}">
+                        <div class="chat-item-head">
+                          <strong>${escapeHtml(entry.playerName)}</strong>
+                          <span>${new Date(entry.createdAt).toLocaleTimeString("zh-CN", {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}</span>
+                        </div>
+                        <p>${escapeHtml(entry.text)}</p>
+                      </article>
+                    `,
+                  )
+                  .join("")
+              : `<p class="empty-state">房间里还没有聊天消息。你可以先打个招呼。</p>`
+          }
+        </div>
+        <form id="chatForm" class="chat-form">
+          <input name="chatText" type="text" maxlength="180" placeholder="发一句消息给房间里的朋友" required />
+          <button class="primary-btn" type="submit">发送</button>
+        </form>
+      </div>
+    `;
+  }
+
   if (state.ui.panel === "members") {
     title = "房间成员";
     content = state.roomView.players.length
@@ -983,12 +1436,13 @@ function renderDrawer() {
         <ul>
           <li>所有设备连接的是同一个服务端房间，房间号一致就代表同一桌。</li>
           <li>每一局开场时，所有已落座玩家先强制下 ${formatMoney(limits.blindCall)} 进场。</li>
-          <li>从第 2 轮开始，玩家可以继续暗跟 ${formatMoney(limits.blindCall)}，或者先看自己的 3 张牌。</li>
+          <li>从第 2 轮开始，玩家可以继续暗跟 ${formatMoney(limits.blindCall)}，或者先看自己的 3 张牌。每一轮的先手都会按座位顺时针自动轮换。</li>
           <li>看完自己的牌后，如果还想继续留局，需要跟注 ${formatMoney(limits.seenCall)}。</li>
           <li>看别人牌时，可以选择一位仍在局中的对手，并指定查看其中 2 张牌，先付 ${formatMoney(limits.peekFee)}。同一位对手每局只能被你查看一次，但你仍可以换看别的人。</li>
           <li>看完对方 2 张牌后，如果还要继续留局，再付 ${formatMoney(limits.seenCall)}。全桌都会知道是谁看了谁；被看的人在看过自己牌后会知道被看了哪两张。</li>
           <li>如果玩家没弃牌但筹码用完，会进入全下待结算，不会立即出局。1 对 1 时会直接开牌，多人时等本轮结束后按边池结算。</li>
           <li>在场玩家都可以点“同意开牌比大小”。只要仍在场的人全部同意，就会提前摊牌结算。</li>
+          <li>房间默认开启自动连开。只要桌上的玩家筹码条件满足，结算后会自动继续下一局，不需要再点开始。</li>
           <li>房主可以在非牌局进行中为任何玩家加钱、减钱，或者重新设置补码筹码。</li>
         </ul>
       </div>
@@ -1203,9 +1657,26 @@ function renderPeekModal() {
   `;
 }
 
-function renderApp() {
+function flushRender() {
+  state.renderFrame = 0;
   persistUiState();
-  root.innerHTML = state.roomView ? renderRoomView() : renderHomeView();
+  const nextMarkup = state.roomView ? renderRoomView() : renderHomeView();
+  if (nextMarkup === state.lastMarkup) {
+    syncAvatarStage();
+    return;
+  }
+
+  state.lastMarkup = nextMarkup;
+  root.innerHTML = nextMarkup;
+  syncAvatarStage();
+}
+
+function renderApp() {
+  if (state.renderFrame) {
+    return;
+  }
+
+  state.renderFrame = window.requestAnimationFrame(flushRender);
 }
 
 async function refreshRoomSilently() {
@@ -1309,6 +1780,20 @@ async function copyRoomCode() {
   renderApp();
 }
 
+async function triggerAvatarEmote(type) {
+  const me = getViewerPlayer();
+  await sendPresenceAction("avatar_emote", {
+    type,
+    ...(me?.avatar
+      ? {
+          x: me.avatar.x,
+          y: me.avatar.y,
+          facing: me.avatar.facing,
+        }
+      : {}),
+  });
+}
+
 document.addEventListener("click", async (event) => {
   const trigger = event.target.closest("[data-action]");
   if (!trigger) {
@@ -1384,6 +1869,11 @@ document.addEventListener("click", async (event) => {
 
   if (action === "chip-set") {
     await requestChipEdit(String(trigger.dataset.playerId ?? ""), "set");
+    return;
+  }
+
+  if (action === "avatar-emote") {
+    await triggerAvatarEmote(String(trigger.dataset.emote ?? ""));
     return;
   }
 
@@ -1495,6 +1985,17 @@ document.addEventListener("submit", async (event) => {
       await joinRoom({ roomCode, playerName, bankroll });
       return;
     }
+
+    if (form.id === "chatForm") {
+      const formData = new FormData(form);
+      const text = String(formData.get("chatText") ?? "").trim();
+      if (!text) {
+        return;
+      }
+      await sendAction("send_chat", { text });
+      form.reset();
+      return;
+    }
   } catch (error) {
     state.ui.error = error instanceof Error ? error.message : "提交失败。";
     renderApp();
@@ -1533,6 +2034,80 @@ window.addEventListener("online", () => {
   if (state.roomCode && (!state.roomView || state.isRecoveringRoom)) {
     scheduleRoomReconnect("网络已恢复，正在自动回到房间。");
   }
+});
+
+window.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && state.roomCode && state.roomView && !state.isRecoveringRoom) {
+    refreshRoomSilently();
+  }
+});
+
+window.addEventListener("keydown", (event) => {
+  if (isInteractiveTypingTarget(document.activeElement)) {
+    return;
+  }
+
+  const key = event.key.toLowerCase();
+  if (key === "w" || key === "a" || key === "s" || key === "d") {
+    event.preventDefault();
+    if (key === "w") state.avatarKeys.up = true;
+    if (key === "s") state.avatarKeys.down = true;
+    if (key === "a") state.avatarKeys.left = true;
+    if (key === "d") state.avatarKeys.right = true;
+    queueAvatarMovementFrame();
+    return;
+  }
+
+  if (event.repeat) {
+    return;
+  }
+
+  if (key === "f") {
+    event.preventDefault();
+    triggerAvatarEmote("hello");
+    return;
+  }
+
+  if (key === "g") {
+    event.preventDefault();
+    triggerAvatarEmote("splash");
+    return;
+  }
+
+  if (key === "h") {
+    event.preventDefault();
+    triggerAvatarEmote("bonk");
+    return;
+  }
+
+  if (key === "j") {
+    event.preventDefault();
+    triggerAvatarEmote("heart");
+    return;
+  }
+
+  if (key === "k") {
+    event.preventDefault();
+    triggerAvatarEmote("dance");
+    return;
+  }
+
+  if (key === "l") {
+    event.preventDefault();
+    triggerAvatarEmote("cheer");
+  }
+});
+
+window.addEventListener("keyup", (event) => {
+  const key = event.key.toLowerCase();
+  if (key === "w") state.avatarKeys.up = false;
+  if (key === "s") state.avatarKeys.down = false;
+  if (key === "a") state.avatarKeys.left = false;
+  if (key === "d") state.avatarKeys.right = false;
+});
+
+window.addEventListener("blur", () => {
+  stopAvatarMovement();
 });
 
 bootstrap();

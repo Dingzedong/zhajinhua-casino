@@ -25,6 +25,29 @@ const SEEN_CALL = 50;
 const PEEK_FEE = 50;
 const SEAT_COUNT = 10;
 const PEEK_CHOICES = new Set(["0,1", "0,2", "1,2"]);
+const AVATAR_MIN = 4;
+const AVATAR_MAX = 96;
+const AVATAR_SPAWNS = [
+  { x: 10, y: 22 },
+  { x: 26, y: 14 },
+  { x: 44, y: 24 },
+  { x: 62, y: 15 },
+  { x: 80, y: 24 },
+  { x: 90, y: 18 },
+  { x: 16, y: 72 },
+  { x: 34, y: 82 },
+  { x: 58, y: 80 },
+  { x: 82, y: 72 },
+];
+const AVATAR_HUES = [18, 44, 82, 132, 188, 224, 272, 318];
+const AVATAR_VARIANTS = [
+  { kind: "mochi", shape: "round" },
+  { kind: "kitty", shape: "round" },
+  { kind: "bot", shape: "square" },
+  { kind: "sprout", shape: "round" },
+  { kind: "bunny", shape: "round" },
+  { kind: "bear", shape: "square" },
+];
 
 const rooms = new Map();
 let persistQueue = Promise.resolve();
@@ -38,7 +61,11 @@ function createInitialGameState() {
     resultMessage: "朋友加入后，先安排座位，再开始这一局。",
     logs: [createBootLog()],
     privateViews: {},
+    privateNotices: {},
     showdownVotes: {},
+    autoStartAt: null,
+    handStarterSeatIndex: null,
+    roundStarterSeatIndex: null,
   };
 }
 
@@ -50,12 +77,60 @@ function createBootLog() {
   };
 }
 
+function createRoomSettings() {
+  return {
+    autoNextHand: true,
+    autoNextDelayMs: 4500,
+  };
+}
+
 function formatMoney(amount) {
   return `¥${amount}`;
 }
 
 function seatLabel(seatIndex) {
   return `座位 ${seatIndex + 1}`;
+}
+
+function clampAvatarValue(value) {
+  return Math.min(AVATAR_MAX, Math.max(AVATAR_MIN, Number(value) || 0));
+}
+
+function createAvatarState(index = 0) {
+  const spawn = AVATAR_SPAWNS[index % AVATAR_SPAWNS.length];
+  const variant = AVATAR_VARIANTS[index % AVATAR_VARIANTS.length];
+  return {
+    x: spawn.x,
+    y: spawn.y,
+    hue: AVATAR_HUES[index % AVATAR_HUES.length],
+    kind: variant.kind,
+    shape: variant.shape,
+    facing: index % 2 === 0 ? "right" : "left",
+    bubbleText: "",
+    bubbleKind: "",
+    bubbleUntil: 0,
+    effectType: "",
+    effectUntil: 0,
+  };
+}
+
+function hydrateAvatarState(rawAvatar, index = 0) {
+  const base = createAvatarState(index);
+  return {
+    ...base,
+    ...(rawAvatar ?? {}),
+    x: clampAvatarValue(rawAvatar?.x ?? base.x),
+    y: clampAvatarValue(rawAvatar?.y ?? base.y),
+    hue: Number.isFinite(Number(rawAvatar?.hue)) ? Number(rawAvatar.hue) : base.hue,
+    kind: AVATAR_VARIANTS.some((variant) => variant.kind === rawAvatar?.kind) ? rawAvatar.kind : base.kind,
+    shape: ["square", "round"].includes(rawAvatar?.shape) ? rawAvatar.shape : base.shape,
+    facing: rawAvatar?.facing === "left" ? "left" : "right",
+    bubbleText: typeof rawAvatar?.bubbleText === "string" ? rawAvatar.bubbleText : "",
+    bubbleKind: typeof rawAvatar?.bubbleKind === "string" ? rawAvatar.bubbleKind : "",
+    bubbleUntil: Number(rawAvatar?.bubbleUntil ?? 0),
+    effectType: typeof rawAvatar?.effectType === "string" ? rawAvatar.effectType : "",
+    effectUntil: Number(rawAvatar?.effectUntil ?? 0),
+  };
 }
 
 function addLog(room, text, tone = "info") {
@@ -68,12 +143,13 @@ function addLog(room, text, tone = "info") {
   room.updatedAt = Date.now();
 }
 
-function createPlayer(sessionId, name, bankroll) {
+function createPlayer(sessionId, name, bankroll, avatar) {
   return {
     id: randomUUID(),
     sessionId,
     name,
     bankroll,
+    avatar,
     seatIndex: null,
     hand: [],
     activeInHand: false,
@@ -89,6 +165,68 @@ function createPlayer(sessionId, name, bankroll) {
   };
 }
 
+function createChatMessage(player, text) {
+  return {
+    id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+    playerId: player.id,
+    playerName: player.name,
+    text,
+    createdAt: Date.now(),
+  };
+}
+
+function setAvatarBubble(player, text, kind = "chat", duration = 5000) {
+  player.avatar.bubbleText = text;
+  player.avatar.bubbleKind = kind;
+  player.avatar.bubbleUntil = Date.now() + duration;
+}
+
+function setAvatarEffect(player, type, duration = 1200) {
+  player.avatar.effectType = type;
+  player.avatar.effectUntil = Date.now() + duration;
+}
+
+function createAvatarView(player) {
+  const now = Date.now();
+  return {
+    x: clampAvatarValue(player.avatar?.x),
+    y: clampAvatarValue(player.avatar?.y),
+    hue: player.avatar?.hue ?? 44,
+    kind: player.avatar?.kind ?? "mochi",
+    shape: player.avatar?.shape ?? "round",
+    facing: player.avatar?.facing === "left" ? "left" : "right",
+    bubbleText: player.avatar?.bubbleUntil > now ? player.avatar.bubbleText : "",
+    bubbleKind: player.avatar?.bubbleUntil > now ? player.avatar.bubbleKind : "",
+    bubbleUntil: player.avatar?.bubbleUntil > now ? player.avatar.bubbleUntil : 0,
+    effectType: player.avatar?.effectUntil > now ? player.avatar.effectType : "",
+    effectUntil: player.avatar?.effectUntil > now ? player.avatar.effectUntil : 0,
+  };
+}
+
+function buildPresenceSnapshot(room) {
+  return {
+    players: room.players.map((player) => ({
+      id: player.id,
+      avatar: createAvatarView(player),
+    })),
+  };
+}
+
+function addChatEntry(room, player, text) {
+  room.chat.push(createChatMessage(player, text));
+  room.chat = room.chat.slice(-80);
+  touchRoom(room);
+}
+
+function addPrivateNotice(room, sessionId, text) {
+  if (!sessionId || !text) {
+    return;
+  }
+
+  const current = room.game.privateNotices[sessionId];
+  room.game.privateNotices[sessionId] = current ? `${current}\n${text}` : text;
+}
+
 function touchRoom(room) {
   room.updatedAt = Date.now();
 }
@@ -100,6 +238,8 @@ function serializeRoom(room) {
     ownerSessionId: room.ownerSessionId,
     players: room.players,
     seats: room.seats,
+    chat: room.chat,
+    settings: room.settings,
     game: room.game,
     createdAt: room.createdAt ?? Date.now(),
     updatedAt: room.updatedAt ?? Date.now(),
@@ -112,18 +252,30 @@ function hydrateRoom(snapshot) {
     code: snapshot.code,
     name: snapshot.name,
     ownerSessionId: snapshot.ownerSessionId,
-    players: Array.isArray(snapshot.players) ? snapshot.players : [],
+    players: Array.isArray(snapshot.players)
+      ? snapshot.players.map((player, index) => ({
+          ...player,
+          avatar: hydrateAvatarState(player.avatar, index),
+        }))
+      : [],
     seats: Array.isArray(snapshot.seats) ? snapshot.seats : Array(SEAT_COUNT).fill(null),
+    chat: Array.isArray(snapshot.chat) ? snapshot.chat : [],
+    settings: {
+      ...createRoomSettings(),
+      ...(snapshot.settings ?? {}),
+    },
     game: {
       ...createInitialGameState(),
       ...game,
       logs: Array.isArray(game.logs) && game.logs.length ? game.logs : [createBootLog()],
       privateViews: game.privateViews ?? {},
+      privateNotices: game.privateNotices ?? {},
       showdownVotes: game.showdownVotes ?? {},
     },
     createdAt: Number(snapshot.createdAt ?? Date.now()),
     updatedAt: Number(snapshot.updatedAt ?? Date.now()),
     streams: new Set(),
+    nextHandTimer: null,
   };
 }
 
@@ -160,6 +312,7 @@ async function loadPersistedRooms() {
       }
       const room = hydrateRoom(snapshot);
       rooms.set(room.code, room);
+      restoreAutoNextHand(room);
     });
 
     if (snapshots.length) {
@@ -189,6 +342,21 @@ function getPlayerBySession(room, sessionId) {
   return room.players.find((player) => player.sessionId === sessionId) ?? null;
 }
 
+function getNearestAvatarTarget(room, actor) {
+  const candidates = room.players.filter((player) => player.id !== actor.id);
+  if (!candidates.length) {
+    return null;
+  }
+
+  return candidates
+    .map((player) => {
+      const dx = (player.avatar?.x ?? 50) - (actor.avatar?.x ?? 50);
+      const dy = (player.avatar?.y ?? 50) - (actor.avatar?.y ?? 50);
+      return { player, distance: Math.hypot(dx, dy) };
+    })
+    .sort((left, right) => left.distance - right.distance)[0]?.player ?? null;
+}
+
 function getWaitingPlayers(room) {
   return room.players
     .filter((player) => player.seatIndex === null)
@@ -201,12 +369,46 @@ function getSeatedPlayers(room) {
     .sort((left, right) => left.seatIndex - right.seatIndex);
 }
 
+function sortPlayersClockwise(players, startSeatIndex = null) {
+  if (!players.length) {
+    return [];
+  }
+  if (startSeatIndex === null || startSeatIndex === undefined || startSeatIndex < 0) {
+    return [...players].sort((left, right) => left.seatIndex - right.seatIndex);
+  }
+
+  return [...players].sort((left, right) => {
+    const leftDistance = (left.seatIndex - startSeatIndex + SEAT_COUNT) % SEAT_COUNT;
+    const rightDistance = (right.seatIndex - startSeatIndex + SEAT_COUNT) % SEAT_COUNT;
+    if (leftDistance !== rightDistance) {
+      return leftDistance - rightDistance;
+    }
+    return left.seatIndex - right.seatIndex;
+  });
+}
+
 function getActivePlayers(room) {
   return getSeatedPlayers(room).filter((player) => player.activeInHand && !player.folded);
 }
 
 function getActionablePlayers(room) {
   return getActivePlayers(room).filter((player) => !player.isAllIn);
+}
+
+function getNextSeatIndex(players, fromSeatIndex = null) {
+  if (!players.length) {
+    return null;
+  }
+  if (fromSeatIndex === null || fromSeatIndex === undefined || fromSeatIndex < 0) {
+    return players[0].seatIndex;
+  }
+
+  const clockwise = sortPlayersClockwise(players, (fromSeatIndex + 1) % SEAT_COUNT);
+  return clockwise[0]?.seatIndex ?? null;
+}
+
+function createRoundQueue(room, startSeatIndex) {
+  return sortPlayersClockwise(getActionablePlayers(room), startSeatIndex).map((player) => player.id);
 }
 
 function getCurrentActor(room) {
@@ -264,7 +466,65 @@ function resetShowdownVotes(room) {
   room.game.showdownVotes = {};
 }
 
+function clearAutoNextHand(room) {
+  if (room.nextHandTimer) {
+    clearTimeout(room.nextHandTimer);
+    room.nextHandTimer = null;
+  }
+  room.game.autoStartAt = null;
+}
+
+async function triggerAutoNextHand(room) {
+  room.nextHandTimer = null;
+  room.game.autoStartAt = null;
+
+  if (!rooms.has(room.code) || room.game.phase !== "finished" || !room.settings.autoNextHand || !getRoomReadyToStart(room)) {
+    await persistRooms();
+    if (rooms.has(room.code)) {
+      broadcastRoom(room);
+    }
+    return;
+  }
+
+  prepareHand(room);
+  await persistRooms();
+  if (rooms.has(room.code)) {
+    broadcastRoom(room);
+  }
+}
+
+function scheduleAutoNextHand(room) {
+  clearAutoNextHand(room);
+  if (room.game.phase !== "finished" || !room.settings.autoNextHand || !getRoomReadyToStart(room)) {
+    return;
+  }
+
+  const delay = Math.max(1200, Number(room.settings.autoNextDelayMs ?? 4500));
+  room.game.autoStartAt = Date.now() + delay;
+  room.nextHandTimer = setTimeout(() => {
+    triggerAutoNextHand(room).catch((error) => {
+      console.error("自动开局失败。", error);
+    });
+  }, delay);
+}
+
+function restoreAutoNextHand(room) {
+  clearAutoNextHand(room);
+  if (room.game.phase !== "finished" || !room.settings.autoNextHand || !room.game.autoStartAt || !getRoomReadyToStart(room)) {
+    room.game.autoStartAt = null;
+    return;
+  }
+
+  const delay = Math.max(250, room.game.autoStartAt - Date.now());
+  room.nextHandTimer = setTimeout(() => {
+    triggerAutoNextHand(room).catch((error) => {
+      console.error("恢复自动开局失败。", error);
+    });
+  }, delay);
+}
+
 function resetPerHandState(room) {
+  clearAutoNextHand(room);
   room.players.forEach((player) => {
     player.hand = [];
     player.activeInHand = false;
@@ -279,7 +539,9 @@ function resetPerHandState(room) {
     player.lastHandLabel = "";
   });
   room.game.privateViews = {};
+  room.game.privateNotices = {};
   resetShowdownVotes(room);
+  room.game.roundStarterSeatIndex = null;
 }
 
 function setPlayerAllIn(player, reason = "全下等待结算") {
@@ -335,20 +597,22 @@ function applySpecialRewards(room) {
   rewardPlayers.forEach((winner) => {
     const reward = getSpecialReward(winner.hand);
     const rewardLabel = getSpecialRewardLabel(winner.hand);
+    let totalPaid = 0;
 
     seatedPlayers.forEach((payer) => {
       if (payer.id === winner.id || payer.bankroll <= 0) {
         return;
       }
 
-      const payment = transferBetweenPlayers(payer, winner, reward, rewardLabel);
-      const fragment = payment.short
-        ? `${payer.name} 只付出 ${formatMoney(payment.paid)}`
-        : `${payer.name} 支付 ${formatMoney(payment.paid)}`;
-      addLog(room, `${winner.name} 拿到${rewardLabel}，${fragment}。`, "special");
+      const payment = transferBetweenPlayers(payer, winner, reward, "特殊结算");
+      totalPaid += payment.paid;
     });
 
-    winner.lastActionText = `触发 ${rewardLabel}`;
+    addPrivateNotice(
+      room,
+      winner.sessionId,
+      `你触发了${rewardLabel}，本轮从其他玩家处额外获得 ${formatMoney(totalPaid)}。`,
+    );
   });
 
   seatedPlayers.forEach((player) => {
@@ -509,6 +773,8 @@ function finishGame(room, reason) {
       player.lastActionText = "等待补码";
     }
   });
+
+  scheduleAutoNextHand(room);
 }
 
 function checkImmediateShowdown(room) {
@@ -538,7 +804,10 @@ function checkImmediateShowdown(room) {
 function beginNextRound(room) {
   resetShowdownVotes(room);
   room.game.round += 1;
-  room.game.roundQueue = getActionablePlayers(room).map((player) => player.id);
+  const actionablePlayers = getActionablePlayers(room);
+  const roundStarterSeatIndex = getNextSeatIndex(actionablePlayers, room.game.roundStarterSeatIndex);
+  room.game.roundStarterSeatIndex = roundStarterSeatIndex;
+  room.game.roundQueue = createRoundQueue(room, roundStarterSeatIndex);
 
   if (!room.game.roundQueue.length) {
     finishGame(room, "所有仍在场玩家都已全下，直接开牌比大小");
@@ -546,7 +815,8 @@ function beginNextRound(room) {
   }
 
   room.game.resultMessage = `第 ${room.game.round} 轮开始`;
-  addLog(room, `第 ${room.game.round} 轮开始。`, "system");
+  const starter = actionablePlayers.find((player) => player.seatIndex === roundStarterSeatIndex);
+  addLog(room, `第 ${room.game.round} 轮开始，由 ${starter?.name ?? "当前先手"} 率先行动，之后顺时针继续。`, "system");
 }
 
 function completeTurn(room, actorId) {
@@ -577,6 +847,9 @@ function prepareHand(room) {
   room.game.resultMessage = "系统发牌中";
 
   const seatedPlayers = getSeatedPlayers(room);
+  const handStarterSeatIndex = getNextSeatIndex(seatedPlayers, room.game.handStarterSeatIndex);
+  room.game.handStarterSeatIndex = handStarterSeatIndex;
+  room.game.roundStarterSeatIndex = handStarterSeatIndex;
   const { hands } = dealHands(seatedPlayers.map((player) => player.id));
 
   seatedPlayers.forEach((player) => {
@@ -617,7 +890,7 @@ function prepareHand(room) {
   }
 
   room.game.round = 2;
-  room.game.roundQueue = getActionablePlayers(room).map((player) => player.id);
+  room.game.roundQueue = createRoundQueue(room, room.game.roundStarterSeatIndex);
 
   if (!room.game.roundQueue.length) {
     finishGame(room, "所有仍在场玩家都已全下，直接开牌比大小");
@@ -625,9 +898,10 @@ function prepareHand(room) {
   }
 
   room.game.resultMessage = "第 2 轮开始";
+  const starter = getActionablePlayers(room).find((player) => player.seatIndex === room.game.roundStarterSeatIndex);
   addLog(
     room,
-    "首轮强制下注完成，第 2 轮开始。玩家可以暗跟 20、看自己的牌、查看别人 2 张牌，或发起提前开牌投票。",
+    `首轮强制下注完成，第 2 轮开始。${starter?.name ?? "当前先手"} 先行动，之后顺时针轮转。玩家可以暗跟 20、看自己的牌、查看别人 2 张牌，或发起提前开牌投票。`,
     "system",
   );
 }
@@ -641,7 +915,7 @@ function ensurePrivateView(room, sessionId) {
 
 function createRoom(roomName, ownerName, bankroll, sessionId) {
   const roomCode = generateRoomCode();
-  const owner = createPlayer(sessionId, ownerName, bankroll);
+  const owner = createPlayer(sessionId, ownerName, bankroll, createAvatarState(0));
   const now = Date.now();
   const room = {
     code: roomCode,
@@ -649,10 +923,13 @@ function createRoom(roomName, ownerName, bankroll, sessionId) {
     ownerSessionId: sessionId,
     players: [owner],
     seats: Array(SEAT_COUNT).fill(null),
+    chat: [],
+    settings: createRoomSettings(),
     game: createInitialGameState(),
     createdAt: now,
     updatedAt: now,
     streams: new Set(),
+    nextHandTimer: null,
   };
 
   rooms.set(roomCode, room);
@@ -673,7 +950,7 @@ function joinRoom(room, sessionId, name, bankroll) {
     throw new Error("这个玩家名字已经存在，请换一个。");
   }
 
-  const player = createPlayer(sessionId, name, bankroll);
+  const player = createPlayer(sessionId, name, bankroll, createAvatarState(room.players.length));
   room.players.push(player);
   addLog(room, `${player.name} 通过房间号加入了 ${room.name}，现在可以安排入座。`, "success");
   return player;
@@ -797,12 +1074,20 @@ function handleLeaveRoom(room, sessionId) {
 }
 
 function closeRoom(room, reason = "房间已关闭。") {
+  clearAutoNextHand(room);
   rooms.delete(room.code);
   room.streams.forEach((stream) => {
     sendSse(stream.res, "room_closed", { reason });
     stream.res.end();
   });
   room.streams.clear();
+}
+
+function broadcastPresence(room) {
+  const payload = buildPresenceSnapshot(room);
+  room.streams.forEach((stream) => {
+    sendSse(stream.res, "presence", payload);
+  });
 }
 
 function serializeCard(card) {
@@ -869,6 +1154,7 @@ function createPlayerView(room, player, sessionId) {
     peekedTargetIds: [...player.peekedTargetIds],
     lastActionText: player.lastActionText,
     revealNote: reveal.note,
+    avatar: createAvatarView(player),
     cards: player.hand.map((card, index) => (visible.has(index) ? serializeCard(card) : null)),
   };
 }
@@ -890,11 +1176,16 @@ function buildRoomView(room, sessionId) {
       ownerName: getPlayerBySession(room, room.ownerSessionId)?.name ?? "",
       phase: room.game.phase,
     },
+    settings: {
+      autoNextHand: Boolean(room.settings.autoNextHand),
+      autoNextDelayMs: Number(room.settings.autoNextDelayMs ?? 4500),
+    },
     viewer: {
       sessionId,
       isOwner: room.ownerSessionId === sessionId,
       playerId: viewer?.id ?? null,
       playerName: viewer?.name ?? null,
+      privateNotice: room.game.privateNotices[sessionId] ?? "",
     },
     players,
     waitingPlayers,
@@ -909,6 +1200,7 @@ function buildRoomView(room, sessionId) {
       phase: room.game.phase,
       round: room.game.round,
       pot: room.game.pot,
+      autoStartAt: room.game.autoStartAt,
       resultMessage: room.game.resultMessage,
       currentActorId: currentActor?.id ?? null,
       currentActorName: currentActor?.name ?? null,
@@ -923,6 +1215,7 @@ function buildRoomView(room, sessionId) {
       seenCall: SEEN_CALL,
       peekFee: PEEK_FEE,
     },
+    chat: room.chat,
     canStart: getRoomReadyToStart(room),
   };
 }
@@ -977,6 +1270,101 @@ function assertShowdownParticipant(room, sessionId) {
 
 function executeAction(room, sessionId, payload) {
   const action = payload.action;
+
+  if (action === "send_chat") {
+    const sender = getPlayerBySession(room, sessionId);
+    if (!sender) {
+      throw new Error("你还没有加入这个房间。");
+    }
+
+    const text = String(payload.text ?? "").trim();
+    if (!text) {
+      throw new Error("聊天内容不能为空。");
+    }
+    if (text.length > 180) {
+      throw new Error("聊天内容请控制在 180 个字以内。");
+    }
+
+    addChatEntry(room, sender, text);
+    setAvatarBubble(sender, text.slice(0, 18), "chat", 5400);
+    setAvatarEffect(sender, "wave", 1100);
+    return;
+  }
+
+  if (action === "move_avatar") {
+    const player = getPlayerBySession(room, sessionId);
+    if (!player) {
+      throw new Error("你还没有加入这个房间。");
+    }
+
+    player.avatar.x = clampAvatarValue(payload.x);
+    player.avatar.y = clampAvatarValue(payload.y);
+    player.avatar.facing = payload.facing === "left" ? "left" : "right";
+    return { persist: false, broadcast: "presence" };
+  }
+
+  if (action === "avatar_emote") {
+    const player = getPlayerBySession(room, sessionId);
+    if (!player) {
+      throw new Error("你还没有加入这个房间。");
+    }
+
+    if (payload.x !== undefined) {
+      player.avatar.x = clampAvatarValue(payload.x);
+    }
+    if (payload.y !== undefined) {
+      player.avatar.y = clampAvatarValue(payload.y);
+    }
+    if (payload.facing !== undefined) {
+      player.avatar.facing = payload.facing === "left" ? "left" : "right";
+    }
+
+    const type = String(payload.type ?? "").trim();
+    if (type === "hello") {
+      setAvatarBubble(player, "你好呀", "hello", 2200);
+      setAvatarEffect(player, "wave", 1100);
+      return { persist: false, broadcast: "presence" };
+    }
+
+    if (type === "heart") {
+      setAvatarBubble(player, "送你爱心", "heart", 2400);
+      setAvatarEffect(player, "heart", 1400);
+      return { persist: false, broadcast: "presence" };
+    }
+
+    if (type === "dance") {
+      setAvatarBubble(player, "摇摆一下", "dance", 2200);
+      setAvatarEffect(player, "dance", 1500);
+      return { persist: false, broadcast: "presence" };
+    }
+
+    if (type === "cheer") {
+      setAvatarBubble(player, "耶！", "cheer", 2000);
+      setAvatarEffect(player, "cheer", 1200);
+      return { persist: false, broadcast: "presence" };
+    }
+
+    const target = getNearestAvatarTarget(room, player);
+    if (type === "splash") {
+      setAvatarBubble(player, target ? `泼水给 ${target.name}` : "泼水！", "splash", 2200);
+      setAvatarEffect(player, "splash-cast", 950);
+      if (target) {
+        setAvatarEffect(target, "splash", 1400);
+      }
+      return { persist: false, broadcast: "presence" };
+    }
+
+    if (type === "bonk") {
+      setAvatarBubble(player, target ? `敲一下 ${target.name}` : "轻轻敲一下", "bonk", 2200);
+      setAvatarEffect(player, "bonk-cast", 900);
+      if (target) {
+        setAvatarEffect(target, "bonk", 1400);
+      }
+      return { persist: false, broadcast: "presence" };
+    }
+
+    throw new Error("未知的小人互动动作。");
+  }
 
   if (action === "seat_player") {
     assertOwner(room, sessionId);
@@ -1297,12 +1685,23 @@ async function handleApi(req, res, url) {
       throw new Error("你还没有加入这个房间。");
     }
 
-    executeAction(room, sessionId, body);
-    await persistRooms();
+    const actionResult = executeAction(room, sessionId, body);
+    if (actionResult?.persist !== false) {
+      await persistRooms();
+    }
     if (rooms.has(room.code)) {
-      broadcastRoom(room);
+      if (actionResult?.broadcast === "presence") {
+        broadcastPresence(room);
+      } else {
+        broadcastRoom(room);
+      }
       if (getPlayerBySession(room, sessionId)) {
-        sendJson(res, 200, { ok: true, state: buildRoomView(room, sessionId) });
+        sendJson(res, 200, {
+          ok: true,
+          ...(actionResult?.broadcast === "presence"
+            ? { presence: buildPresenceSnapshot(room) }
+            : { state: buildRoomView(room, sessionId) }),
+        });
       } else {
         sendJson(res, 200, { ok: true, left: true });
       }
