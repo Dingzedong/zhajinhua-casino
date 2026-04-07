@@ -2,19 +2,21 @@ const root = document.querySelector("#app");
 
 const STORAGE_SESSION = "zjh-live-session-id";
 const STORAGE_ROOM = "zjh-live-room-code";
+const STORAGE_UI = "zjh-live-ui-state";
 const storage = window.sessionStorage;
+const initialUi = readStoredUiState();
 
 const seatCoordinates = [
-  { x: 50, y: 7 },
-  { x: 71, y: 12 },
-  { x: 84, y: 27 },
-  { x: 84, y: 60 },
-  { x: 73, y: 82 },
-  { x: 50, y: 90 },
-  { x: 27, y: 82 },
-  { x: 16, y: 60 },
-  { x: 16, y: 27 },
-  { x: 29, y: 12 },
+  { x: 50, y: 13 },
+  { x: 72, y: 18 },
+  { x: 85, y: 34 },
+  { x: 85, y: 63 },
+  { x: 72, y: 82 },
+  { x: 50, y: 88 },
+  { x: 28, y: 82 },
+  { x: 15, y: 63 },
+  { x: 15, y: 34 },
+  { x: 28, y: 18 },
 ];
 
 const state = {
@@ -23,15 +25,53 @@ const state = {
   roomView: null,
   stream: null,
   pollTimer: null,
+  reconnectTimer: null,
+  reconnectAttempts: 0,
+  isRecoveringRoom: false,
   ui: {
-    homeMode: "create",
-    panel: null,
-    seatModal: null,
-    peekTargetId: null,
+    homeMode: initialUi.homeMode,
+    panel: initialUi.panel,
+    seatModal: initialUi.seatModal,
+    peekTargetId: initialUi.peekTargetId,
     error: "",
     info: "",
   },
 };
+
+function readStoredUiState() {
+  try {
+    const raw = storage.getItem(STORAGE_UI);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return {
+      homeMode: parsed.homeMode === "join" ? "join" : "create",
+      panel: ["invite", "members", "rules", "logs"].includes(parsed.panel) ? parsed.panel : null,
+      seatModal:
+        Number.isInteger(parsed.seatModal) && parsed.seatModal >= 0 && parsed.seatModal < 10
+          ? parsed.seatModal
+          : null,
+      peekTargetId: typeof parsed.peekTargetId === "string" ? parsed.peekTargetId : null,
+    };
+  } catch {
+    return {
+      homeMode: "create",
+      panel: null,
+      seatModal: null,
+      peekTargetId: null,
+    };
+  }
+}
+
+function persistUiState() {
+  storage.setItem(
+    STORAGE_UI,
+    JSON.stringify({
+      homeMode: state.ui.homeMode,
+      panel: state.ui.panel,
+      seatModal: state.ui.seatModal,
+      peekTargetId: state.ui.peekTargetId,
+    }),
+  );
+}
 
 function getOrCreateSessionId() {
   const saved = storage.getItem(STORAGE_SESSION);
@@ -71,6 +111,10 @@ function getViewerPlayer() {
 
 function getSeatPlayer(seatIndex) {
   return state.roomView?.seats?.[seatIndex] ?? null;
+}
+
+function getPeekedTargetIds(player) {
+  return Array.isArray(player?.peekedTargetIds) ? player.peekedTargetIds : [];
 }
 
 function getWaitingPlayers() {
@@ -114,6 +158,7 @@ async function createRoom({ roomName, ownerName, bankroll }) {
 
   await connectToRoom(payload.roomCode, payload.state);
   state.ui.info = "房间已经建好，接下来把房间号和访问地址发给朋友。";
+  renderApp();
 }
 
 async function joinRoom({ roomCode, playerName, bankroll }) {
@@ -129,6 +174,7 @@ async function joinRoom({ roomCode, playerName, bankroll }) {
 
   await connectToRoom(payload.roomCode, payload.state);
   state.ui.info = "你已经进入房间，等房主安排座位后就能开局。";
+  renderApp();
 }
 
 async function fetchRoomState(roomCode) {
@@ -143,11 +189,67 @@ function closeStream() {
   }
 }
 
+function clearReconnectTimer() {
+  if (state.reconnectTimer) {
+    window.clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
+}
+
 function stopPolling() {
   if (state.pollTimer) {
     window.clearInterval(state.pollTimer);
     state.pollTimer = null;
   }
+}
+
+function shouldForgetSavedRoom(error) {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return message.includes("房间不存在") || message.includes("你还没有加入这个房间");
+}
+
+function shouldReconnectAfterError(error) {
+  if (shouldForgetSavedRoom(error)) {
+    return false;
+  }
+
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return (
+    message.includes("Failed to fetch") ||
+    message.includes("NetworkError") ||
+    message.includes("服务器返回异常") ||
+    message.includes("请求失败")
+  );
+}
+
+function scheduleRoomReconnect(message = "房间连接短暂中断，正在自动回桌。") {
+  if (!state.roomCode || state.reconnectTimer) {
+    return;
+  }
+
+  state.isRecoveringRoom = true;
+  const nextAttempt = state.reconnectAttempts + 1;
+  const delay = Math.min(10_000, 1_200 * 2 ** Math.min(nextAttempt - 1, 3));
+  state.ui.error = message;
+  renderApp();
+
+  state.reconnectTimer = window.setTimeout(async () => {
+    state.reconnectTimer = null;
+    state.reconnectAttempts = nextAttempt;
+
+    try {
+      await connectToRoom(state.roomCode, null, { preserveUi: true });
+      state.ui.info = "已自动回到房间，并恢复当前桌面状态。";
+      renderApp();
+    } catch (error) {
+      if (shouldForgetSavedRoom(error)) {
+        clearRoom(error instanceof Error ? error.message : "房间已无法恢复。");
+        return;
+      }
+
+      scheduleRoomReconnect(`房间连接中断，正在进行第 ${nextAttempt + 1} 次重连。`);
+    }
+  }, delay);
 }
 
 function startPolling() {
@@ -167,16 +269,22 @@ function startPolling() {
   }, 3000);
 }
 
-async function connectToRoom(roomCode, nextState = null) {
+async function connectToRoom(roomCode, nextState = null, options = {}) {
+  const preserveUi = options.preserveUi === true;
   closeStream();
   stopPolling();
+  clearReconnectTimer();
   state.roomCode = roomCode;
+  state.reconnectAttempts = 0;
+  state.isRecoveringRoom = false;
   storage.setItem(STORAGE_ROOM, roomCode);
   localStorage.removeItem(STORAGE_ROOM);
   state.roomView = nextState ?? (await fetchRoomState(roomCode));
-  state.ui.panel = null;
-  state.ui.seatModal = null;
-  state.ui.peekTargetId = null;
+  if (!preserveUi) {
+    state.ui.panel = null;
+    state.ui.seatModal = null;
+    state.ui.peekTargetId = null;
+  }
   renderApp();
 
   const stream = new EventSource(
@@ -194,11 +302,13 @@ async function connectToRoom(roomCode, nextState = null) {
   });
 
   stream.onerror = () => {
-    state.ui.error = "实时连接短暂中断，正在自动重连。";
-    renderApp();
+    scheduleRoomReconnect("实时连接短暂中断，正在恢复房间同步。");
   };
 
   stream.onopen = () => {
+    clearReconnectTimer();
+    state.reconnectAttempts = 0;
+    state.isRecoveringRoom = false;
     state.ui.error = "";
     renderApp();
   };
@@ -210,8 +320,11 @@ async function connectToRoom(roomCode, nextState = null) {
 function clearRoom(message = "") {
   closeStream();
   stopPolling();
+  clearReconnectTimer();
   state.roomCode = "";
   state.roomView = null;
+  state.reconnectAttempts = 0;
+  state.isRecoveringRoom = false;
   state.ui.panel = null;
   state.ui.seatModal = null;
   state.ui.peekTargetId = null;
@@ -247,7 +360,15 @@ async function sendAction(action, extra = {}) {
     }
     renderApp();
   } catch (error) {
+    if (shouldForgetSavedRoom(error)) {
+      clearRoom(error instanceof Error ? error.message : "房间已无法恢复。");
+      return;
+    }
+
     state.ui.error = error instanceof Error ? error.message : "操作失败。";
+    if (shouldReconnectAfterError(error) && state.roomCode) {
+      scheduleRoomReconnect("请求没有成功送达，正在检查房间连接。");
+    }
     renderApp();
   }
 }
@@ -302,6 +423,26 @@ function renderSeatCards(player) {
   `;
 }
 
+function renderRecoveryCard() {
+  if (!state.roomCode || state.roomView) {
+    return "";
+  }
+
+  return `
+    <article class="surface inset-card" style="margin-bottom:18px;">
+      <p class="eyebrow">Recovery</p>
+      <h2>正在尝试回到你的房间</h2>
+      <p class="section-text">
+        已记住房间号 ${escapeHtml(state.roomCode)} 和当前设备会话。就算刚才网络抖动、刷新页面或服务短暂重启，也会继续自动重连并恢复到同一张桌子。
+      </p>
+      <div class="button-row button-row-wrap" style="margin-top:14px;">
+        <button class="primary-btn" type="button" data-action="retry-room-recovery">立即重试</button>
+        <button class="ghost-btn" type="button" data-action="forget-saved-room">放弃恢复</button>
+      </div>
+    </article>
+  `;
+}
+
 function renderHomeView() {
   return `
     <div class="page-shell">
@@ -336,6 +477,8 @@ function renderHomeView() {
             </button>
           </div>
         </div>
+
+        ${renderRecoveryCard()}
 
         <div class="home-grid">
           <article class="surface inset-card">
@@ -433,6 +576,48 @@ function renderStatusLine() {
   `;
 }
 
+function renderChipEditorButtons(player) {
+  if (!state.roomView?.viewer.isOwner || state.roomView.game.phase === "inHand") {
+    return "";
+  }
+
+  return `
+    <div class="button-row button-row-wrap member-actions">
+      <button class="ghost-btn" type="button" data-action="chip-add" data-player-id="${player.id}">加钱</button>
+      <button class="ghost-btn" type="button" data-action="chip-remove" data-player-id="${player.id}">减钱</button>
+      <button class="primary-btn" type="button" data-action="chip-set" data-player-id="${player.id}">
+        ${player.bankroll <= 0 ? "重新入场" : "重设筹码"}
+      </button>
+    </div>
+  `;
+}
+
+function renderShowdownVoteBox(me) {
+  const roomView = state.roomView;
+  if (!roomView || roomView.game.phase !== "inHand" || !me || !me.activeInHand || me.folded) {
+    return "";
+  }
+
+  const voterNames = roomView.game.showdownVoterNames ?? [];
+  const voteSummary = roomView.game.showdownEligibleCount
+    ? `${roomView.game.showdownVoteCount}/${roomView.game.showdownEligibleCount}`
+    : "0/0";
+
+  return `
+    <div class="action-note vote-panel">
+      <strong>提前开牌比大小</strong>
+      <p>
+        当前已有 ${voteSummary} 位在场玩家同意提前开牌${voterNames.length ? `：${escapeHtml(voterNames.join("、"))}` : "。"}
+      </p>
+      <div class="button-row button-row-wrap" style="margin-top:10px;">
+        <button class="${roomView.game.showdownRequestedByViewer ? "ghost-btn" : "primary-btn"}" type="button" data-action="toggle-showdown-vote">
+          ${roomView.game.showdownRequestedByViewer ? "取消同意开牌" : "同意开牌比大小"}
+        </button>
+      </div>
+    </div>
+  `;
+}
+
 function renderCommandArea() {
   const roomView = state.roomView;
   const me = getViewerPlayer();
@@ -507,23 +692,54 @@ function renderCommandArea() {
         <div>
           <p class="eyebrow">Action Desk</p>
           <h2>${currentActor ? `现在轮到 ${escapeHtml(currentActor.name)}` : "正在整理行动顺序"}</h2>
-          <p class="section-text">你的设备会实时同步当前行动玩家和底池，不需要刷新页面。</p>
+          <p class="section-text">
+            ${
+              me.isAllIn
+                ? "你当前已经全下，仍然在场，等其他玩家结束本轮后会自动开牌结算。"
+                : "你的设备会实时同步当前行动玩家和底池，不需要刷新页面。"
+            }
+          </p>
         </div>
       </div>
+      ${renderShowdownVoteBox(me)}
     `;
   }
 
+  const peekCandidates = getPeekCandidates();
+  const peekedTargetIds = getPeekedTargetIds(me);
+  const activeOpponents = state.roomView.players.filter(
+    (player) => player.id !== me.id && player.activeInHand && !player.folded && player.seatIndex !== null,
+  );
+  const peekDisabled = !peekCandidates.length;
   const seenActions = `
     <div class="button-row button-row-wrap">
       <button class="primary-btn" type="button" data-action="seen-call">看牌后跟注 ${formatMoney(roomView.limits.seenCall)}</button>
-      <button class="ghost-btn" type="button" data-action="open-peek" ${getPeekCandidates().length ? "" : "disabled"}>
-        看别人 2 张后继续 ${formatMoney(roomView.limits.peekFee + roomView.limits.seenCall)}
+      <button class="ghost-btn" type="button" data-action="open-peek" ${peekDisabled ? "disabled" : ""}>
+        ${
+          !activeOpponents.length
+            ? "当前没有可看的对手"
+            : !peekCandidates.length
+              ? "当前对手你都已经看过"
+              : `看别人 2 张后继续 ${formatMoney(roomView.limits.peekFee + roomView.limits.seenCall)}`
+        }
       </button>
       <button class="danger-btn" type="button" data-action="fold">弃牌</button>
     </div>
-    <p class="action-note">看别人牌会先付 ${formatMoney(roomView.limits.peekFee)} 查看 2 张，再补 ${formatMoney(
-      roomView.limits.seenCall,
-    )} 继续留局，结果直接显示在你当前设备的桌面上。</p>
+    <p class="action-note">
+      ${
+        !activeOpponents.length
+          ? "当前桌上已经没有其他仍在局中的目标可看，等新的回合或其他人继续行动后再看。"
+          : !peekCandidates.length
+            ? "你本局已经看过当前仍在局中的所有对手了，不能重复看同一个人。其他人仍会知道是谁看了谁；被看的人在看过自己手牌后，会知道被看了哪两张。"
+            : peekedTargetIds.length
+              ? `你本局已经看过 ${peekedTargetIds.length} 位对手，但还可以继续看没有看过的新目标。看别人牌会先付 ${formatMoney(
+                  roomView.limits.peekFee,
+                )} 查看 2 张，再补 ${formatMoney(roomView.limits.seenCall)} 继续留局。`
+              : `看别人牌会先付 ${formatMoney(roomView.limits.peekFee)} 查看 2 张，再补 ${formatMoney(
+                  roomView.limits.seenCall,
+                )} 继续留局。同一位对手每局只能被你查看一次，但你仍可以换看其他人。`
+      }
+    </p>
   `;
 
   const blindActions = `
@@ -532,7 +748,7 @@ function renderCommandArea() {
       <button class="ghost-btn" type="button" data-action="see-cards">看自己的牌</button>
       <button class="danger-btn" type="button" data-action="fold">弃牌</button>
     </div>
-    <p class="action-note">第一步可以继续暗跟 20，或者先看自己的 3 张牌。看完后如果继续，需要跟注 50。</p>
+    <p class="action-note">第一步可以继续暗跟 20，或者先看自己的 3 张牌。看完后如果继续，需要跟注 50；如果后面全员同意，也可以提前开牌比大小。</p>
   `;
 
   return `
@@ -541,11 +757,14 @@ function renderCommandArea() {
         <p class="eyebrow">Action Desk</p>
         <h2>轮到你了，${escapeHtml(me.name)}</h2>
         <p class="section-text">
-          第 ${roomView.game.round} 轮 · 当前剩余 ${formatMoney(me.bankroll)} · 状态：${escapeHtml(me.hasSeen ? "已看牌" : "暗牌")}
+          第 ${roomView.game.round} 轮 · 当前剩余 ${formatMoney(me.bankroll)} · 状态：${escapeHtml(
+            me.isAllIn ? "全下待结算" : me.hasSeen ? "已看牌" : "暗牌",
+          )}
         </p>
       </div>
     </div>
     ${me.hasSeen ? seenActions : blindActions}
+    ${renderShowdownVoteBox(me)}
   `;
 }
 
@@ -578,6 +797,7 @@ function renderTableSeats() {
                 <div class="seat-name">${escapeHtml(player.name)}</div>
                 <div class="seat-bankroll">${formatMoney(player.bankroll)}</div>
                 <div class="seat-status">${escapeHtml(player.status)}</div>
+                ${player.lastActionText ? `<div class="seat-action">${escapeHtml(player.lastActionText)}</div>` : ""}
                 ${renderSeatCards(player)}
               `
               : `
@@ -742,8 +962,10 @@ function renderDrawer() {
                   <article class="member-card">
                     <div>
                       <strong>${escapeHtml(player.name)}</strong>
-                      <p>${player.seatIndex !== null ? `${seatLabel(player.seatIndex)} · ` : ""}${escapeHtml(player.status)} · ${formatMoney(player.bankroll)}</p>
+                      <p>${player.seatIndex !== null ? `${seatLabel(player.seatIndex)} · ` : ""}${escapeHtml(player.status)} · ${formatMoney(player.bankroll)}${state.roomView.game.phase === "inHand" ? ` · 已投入 ${formatMoney(player.commitment)}` : ""}</p>
+                      <p class="muted-note">${escapeHtml(player.lastActionText)}</p>
                     </div>
+                    ${renderChipEditorButtons(player)}
                   </article>
                 `,
               )
@@ -763,9 +985,11 @@ function renderDrawer() {
           <li>每一局开场时，所有已落座玩家先强制下 ${formatMoney(limits.blindCall)} 进场。</li>
           <li>从第 2 轮开始，玩家可以继续暗跟 ${formatMoney(limits.blindCall)}，或者先看自己的 3 张牌。</li>
           <li>看完自己的牌后，如果还想继续留局，需要跟注 ${formatMoney(limits.seenCall)}。</li>
-          <li>看别人牌时，可以选择一位仍在局中的对手，并指定查看其中 2 张牌，先付 ${formatMoney(limits.peekFee)}。</li>
-          <li>看完对方 2 张牌后，如果还要继续留局，再付 ${formatMoney(limits.seenCall)}。</li>
-          <li>只剩一位玩家在场，或者有人资金归零，本局立即结束并结算。</li>
+          <li>看别人牌时，可以选择一位仍在局中的对手，并指定查看其中 2 张牌，先付 ${formatMoney(limits.peekFee)}。同一位对手每局只能被你查看一次，但你仍可以换看别的人。</li>
+          <li>看完对方 2 张牌后，如果还要继续留局，再付 ${formatMoney(limits.seenCall)}。全桌都会知道是谁看了谁；被看的人在看过自己牌后会知道被看了哪两张。</li>
+          <li>如果玩家没弃牌但筹码用完，会进入全下待结算，不会立即出局。1 对 1 时会直接开牌，多人时等本轮结束后按边池结算。</li>
+          <li>在场玩家都可以点“同意开牌比大小”。只要仍在场的人全部同意，就会提前摊牌结算。</li>
+          <li>房主可以在非牌局进行中为任何玩家加钱、减钱，或者重新设置补码筹码。</li>
         </ul>
       </div>
     `;
@@ -832,9 +1056,14 @@ function renderSeatModal() {
               ${
                 state.roomView.viewer.isOwner && state.roomView.game.phase !== "inHand"
                   ? `
-                    <div class="button-row" style="margin-top:14px;">
+                    <div class="button-row button-row-wrap" style="margin-top:14px;">
                       <button class="ghost-btn" type="button" data-action="remove-seat" data-seat-index="${seatIndex}">
                         撤下座位
+                      </button>
+                      <button class="ghost-btn" type="button" data-action="chip-add" data-player-id="${player.id}">加钱</button>
+                      <button class="ghost-btn" type="button" data-action="chip-remove" data-player-id="${player.id}">减钱</button>
+                      <button class="primary-btn" type="button" data-action="chip-set" data-player-id="${player.id}">
+                        ${player.bankroll <= 0 ? "重新入场" : "重设筹码"}
                       </button>
                     </div>
                   `
@@ -881,8 +1110,14 @@ function getPeekCandidates() {
   if (!me) {
     return [];
   }
+  const peekedTargetIds = getPeekedTargetIds(me);
   return state.roomView.players.filter(
-    (player) => player.id !== me.id && player.activeInHand && !player.folded && player.seatIndex !== null,
+    (player) =>
+      player.id !== me.id &&
+      player.activeInHand &&
+      !player.folded &&
+      player.seatIndex !== null &&
+      !peekedTargetIds.includes(player.id),
   );
 }
 
@@ -912,7 +1147,7 @@ function renderPeekModal() {
         <p class="section-text">
           先付 ${formatMoney(state.roomView.limits.peekFee)} 查看对方 2 张牌，再补 ${formatMoney(
             state.roomView.limits.seenCall,
-          )} 继续留局。结果只会显示在你的当前设备上。
+          )} 继续留局。你不能在同一局里重复看同一个人，但仍可以换看其他对手。全桌会知道你看了谁，但对方只有在看过自己牌后才知道被看了哪两张。
         </p>
         <div class="peek-layout">
           <div class="simple-list">
@@ -969,6 +1204,7 @@ function renderPeekModal() {
 }
 
 function renderApp() {
+  persistUiState();
   root.innerHTML = state.roomView ? renderRoomView() : renderHomeView();
 }
 
@@ -1022,6 +1258,43 @@ function closePeekModal() {
   renderApp();
 }
 
+async function requestChipEdit(playerId, mode) {
+  const player = state.roomView?.players.find((entry) => entry.id === playerId);
+  if (!player) {
+    return;
+  }
+
+  const defaultValue = mode === "set" ? String(Math.max(200, player.bankroll || 500)) : "100";
+  const label =
+    mode === "set"
+      ? `${player.name} 的新筹码`
+      : mode === "delta"
+        ? `输入要给 ${player.name} 增加的筹码`
+        : `输入要从 ${player.name} 扣除的筹码`;
+  const raw = window.prompt(label, defaultValue);
+  if (raw === null) {
+    return;
+  }
+
+  const amount = Math.floor(Number(raw));
+  if (!Number.isFinite(amount) || amount < 0) {
+    state.ui.error = "请输入大于等于 0 的整数筹码。";
+    renderApp();
+    return;
+  }
+
+  if (mode === "set") {
+    await sendAction("edit_bankroll", { playerId, mode: "set", amount });
+    return;
+  }
+
+  await sendAction("edit_bankroll", {
+    playerId,
+    mode: "delta",
+    amount: mode === "delta" ? amount : -amount,
+  });
+}
+
 async function copyRoomCode() {
   if (!state.roomView) {
     return;
@@ -1043,6 +1316,16 @@ document.addEventListener("click", async (event) => {
   }
 
   const action = trigger.dataset.action;
+
+  if (action === "retry-room-recovery") {
+    scheduleRoomReconnect("正在手动重试恢复房间。");
+    return;
+  }
+
+  if (action === "forget-saved-room") {
+    clearRoom("已放弃恢复这个房间。");
+    return;
+  }
 
   if (action === "switch-home-mode") {
     state.ui.homeMode = trigger.dataset.mode === "join" ? "join" : "create";
@@ -1089,6 +1372,21 @@ document.addEventListener("click", async (event) => {
     return;
   }
 
+  if (action === "chip-add") {
+    await requestChipEdit(String(trigger.dataset.playerId ?? ""), "delta");
+    return;
+  }
+
+  if (action === "chip-remove") {
+    await requestChipEdit(String(trigger.dataset.playerId ?? ""), "subtract");
+    return;
+  }
+
+  if (action === "chip-set") {
+    await requestChipEdit(String(trigger.dataset.playerId ?? ""), "set");
+    return;
+  }
+
   if (action === "start-hand") {
     await sendAction("start_hand");
     return;
@@ -1111,6 +1409,11 @@ document.addEventListener("click", async (event) => {
 
   if (action === "fold") {
     await sendAction("fold");
+    return;
+  }
+
+  if (action === "toggle-showdown-vote") {
+    await sendAction("toggle_showdown_vote");
     return;
   }
 
@@ -1206,15 +1509,30 @@ async function bootstrap() {
   }
 
   try {
-    await connectToRoom(state.roomCode);
-  } catch (error) {
-    storage.removeItem(STORAGE_ROOM);
-    localStorage.removeItem(STORAGE_ROOM);
-    state.roomCode = "";
-    state.roomView = null;
-    state.ui.error = error instanceof Error ? error.message : "恢复房间失败。";
+    state.isRecoveringRoom = true;
+    state.ui.info = "正在恢复你刚才的房间和牌桌状态。";
     renderApp();
+    await connectToRoom(state.roomCode, null, { preserveUi: true });
+    state.ui.info = "已自动回到刚才的房间。";
+    renderApp();
+  } catch (error) {
+    if (shouldForgetSavedRoom(error)) {
+      clearRoom(error instanceof Error ? error.message : "恢复房间失败。");
+      return;
+    }
+
+    state.roomView = null;
+    state.isRecoveringRoom = true;
+    state.ui.error = "暂时没连上房间，系统会继续自动重连。";
+    renderApp();
+    scheduleRoomReconnect("房间暂时不可达，正在自动重连。");
   }
 }
+
+window.addEventListener("online", () => {
+  if (state.roomCode && (!state.roomView || state.isRecoveringRoom)) {
+    scheduleRoomReconnect("网络已恢复，正在自动回到房间。");
+  }
+});
 
 bootstrap();

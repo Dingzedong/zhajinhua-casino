@@ -394,6 +394,11 @@ h3 {
   line-height: 1.6;
 }
 
+.vote-panel strong {
+  display: block;
+  margin-bottom: 4px;
+}
+
 .table-shell {
   margin-top: 14px;
 }
@@ -497,14 +502,14 @@ h3 {
 
 .table-seats {
   position: absolute;
-  inset: 0;
+  inset: 34px 34px 46px;
 }
 
 .seat {
   position: absolute;
-  width: 142px;
-  min-height: 126px;
-  padding: 10px 12px 12px;
+  width: 136px;
+  min-height: 120px;
+  padding: 10px 11px 12px;
   transform: translate(-50%, -50%);
   border-radius: 18px;
   text-align: left;
@@ -524,8 +529,8 @@ h3 {
 }
 
 .seat.is-empty {
-  width: 92px;
-  min-height: 62px;
+  width: 94px;
+  min-height: 66px;
   padding: 10px 12px;
   border-style: dashed;
   border-color: rgba(255, 255, 255, 0.18);
@@ -552,6 +557,17 @@ h3 {
   font-size: 0.74rem;
 }
 
+.seat-action {
+  margin-top: 6px;
+  font-size: 0.68rem;
+  line-height: 1.4;
+  color: rgba(248, 243, 234, 0.72);
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
 .seat-empty-text {
   display: flex;
   flex-direction: column;
@@ -568,7 +584,9 @@ h3 {
   display: flex;
   flex-direction: row;
   align-items: flex-start;
+  flex-wrap: nowrap;
   gap: 0;
+  min-height: 48px;
 }
 
 .seat-card-slot {
@@ -598,6 +616,10 @@ h3 {
   font-size: 0.68rem;
   line-height: 1.45;
   color: var(--gold-soft);
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 .drawer-overlay,
@@ -649,6 +671,10 @@ h3 {
   justify-content: space-between;
   gap: 12px;
   align-items: center;
+}
+
+.member-actions {
+  justify-content: flex-end;
 }
 
 .member-card.is-selected {
@@ -858,6 +884,10 @@ h3 {
     border-radius: 28px;
   }
 
+  .table-seats {
+    inset: 24px 22px 30px;
+  }
+
   .table-ring {
     inset: 14px;
     border-radius: 22px;
@@ -890,6 +920,10 @@ h3 {
 
   .table-board {
     min-height: 900px;
+  }
+
+  .table-seats {
+    inset: 20px 14px 28px;
   }
 
   .seat {
